@@ -1,33 +1,23 @@
 --[[
-    vault_esp_universal.luau
+    v10_custom_gradient_colors_esp.luau
     Universal player ESP — drop into any Roblox script.
 
     USAGE
     -----
     1.  loadstring(game:HttpGet("..."))()   -- or paste inline
-    2.  Tune esp.settings.* to your liking.
-    3.  Call esp.Unload() to clean up everything (all drawings, chams,
-        connections) on script unload or re-exec.
-    4.  Optionally override esp.isEnemy(player) to plug in a team check.
+    2.  Flip features on/off in esp.toggles (one block, all true/false).
+    3.  Tune colours/style in the matching esp.* sub-tables.
+    4.  esp.Unload() cleans up everything (re-exec auto-unloads too).
+    5.  Override esp.isEnemy(player) for a team check.
 
-    FEATURES
-    --------
-    • Box (normal or corner style)
-    • Filled box with transparency
-    • Gradient health bar (red → orange → yellow → green)
-    • Health text %
-    • Name / display-name
-    • Distance [Xm]
-    • Weapon (tool name)
-    • View angle line (which direction they're looking)
-    • Chams (Highlight)  — with optional vis-check colour swap
-    • Max distance filter
-    • Team check hook (override esp.isEnemy)
-    • Frame stagger: full draw every other frame, hide-only on alternating
-      frames so deaths disappear instantly with no extra overhead.
-    • Pooled visibility cache (one raycast per player per render frame).
-    • Gradient health bar uses 4 pre-allocated Line drawings per player —
-      no per-frame allocations in the hot loop.
+    HEALTH BAR
+    ----------
+    Smooth gradient painted across the WHOLE bar: colorHigh at the full-HP
+    end, colorLow at the empty end, blended in HSV so the mids are vivid
+    (green → yellow → orange → red). The gradient is mapped to the real bar,
+    so at full HP you see the whole sweep and as HP drops the green end
+    disappears first — low HP shows only red/orange. Colours are fully
+    customizable (esp.healthBar.colorLow / colorHigh).
 ]]
 
 -- ================================================================
@@ -46,11 +36,14 @@ local vec3        = Vector3.new
 local mathfloor   = math.floor
 local mathclamp   = math.clamp
 local mathmax     = math.max
+local mathmin     = math.min
 local mathtan     = math.tan
 local mathrad     = math.rad
 local tableinsert = table.insert
 local ipairs      = ipairs
 local pairs       = pairs
+
+local HEALTH_SLICES = 40   -- pooled max; actual count adapts to bar height
 
 -- ================================================================
 -- Teardown registry
@@ -78,68 +71,103 @@ local function bindConn(conn)
 end
 
 -- ================================================================
--- ESP settings table — edit these to change defaults
+-- ESP settings
 -- ================================================================
 local esp = {
     enabled  = true,
     maxDist  = 0,       -- 0 = unlimited
 
-    -- box
-    box          = { enabled = true,  type = "Normal", color = colornew(255,255,255), thickness = 1, outline = true },
-    -- "Normal" or "Corner"
-
-    -- filled box
-    filledBox    = { enabled = false, color = colornew(255,255,255), transparency = 0.6 },
-
-    -- health bar
-    -- position: "Left" (vertical, left of box) or "Top" (horizontal, above box)
-    -- colorLow / colorHigh: gradient endpoints — any Color3 you like
-    healthBar    = {
-        enabled   = true,
-        outline   = true,
-        position  = "Left",
-        colorLow  = colornew(255,  0,  0),   -- color at 0% health
-        colorHigh = colornew(  0,255,  0),   -- color at 100% health
+    -- ============================================================
+    -- QUICK TOGGLES — flip true / false (one place for testing)
+    -- ============================================================
+    toggles = {
+        box        = true,
+        boxFill    = false,
+        healthBar  = true,
+        healthText     = false,
+        healthTextMatchBar = false,  -- health % uses the bar's current colour
+        name       = true,
+        distance   = true,
+        weapon     = false,
+        viewAngle  = false,
+        chams      = false,
     },
 
-    -- health text
-    -- matchGradient: if true, text color matches the health bar gradient color
-    healthText   = { enabled = false, color = colornew(255,255,255), matchGradient = false },
+    -- ============================================================
+    -- STYLING — colours / style only (no enable flags here)
+    -- ============================================================
+    -- box: type = "Normal" or "Corner"
+    box          = { type = "Normal", color = colornew(255,255,255), thickness = 1, outline = true },
 
-    -- name
-    name         = { enabled = true,  displayName = true, color = colornew(255,255,255) },
+    filledBox    = { color = colornew(255,255,255), transparency = 0.6 },
 
-    -- distance
-    distance     = { enabled = true,  color = colornew(200,200,200) },
+    -- health bar: position "Left" (vertical) or "Top" (horizontal)
+    -- colorLow = colour at 0% HP (empty end), colorHigh = colour at 100% (full end)
+    healthBar    = {
+        outline   = true,
+        position  = "Left",
+        colorLow  = colornew(255,  0,  0),   -- red  (empty)
+        colorHigh = colornew(  0,255,  0),   -- green (full)
+    },
 
-    -- weapon (equipped Tool name)
-    weapon       = { enabled = false, color = colornew(255,220,80) },
+    -- color = fixed text colour, used when toggles.healthTextMatchBar = false
+    healthText   = { color = colornew(255,255,255) },
 
-    -- view angle
-    viewAngle    = { enabled = false, color = colornew(255,255,255), length = 10 },
+    name         = { displayName = true, color = colornew(255,255,255) },
+    distance     = { color = colornew(200,200,200) },
+    weapon       = { color = colornew(255,220,80) },
+    viewAngle    = { color = colornew(255,255,255), length = 10 },
 
-    -- chams (Highlight)
     chams        = {
-        enabled            = false,
-        visCheck           = false,       -- if true: green when visible, red when not
-        fillColor          = colornew(255,255,255),
-        outlineColor       = colornew(0,0,0),
-        fillTransparency   = 0.4,
-        outlineTransparency= 0,
-        visColor           = colornew(0,255,0),
-        invisColor         = colornew(255,0,0),
+        visCheck            = false,      -- green when visible, red when not
+        fillColor           = colornew(255,255,255),
+        outlineColor        = colornew(0,0,0),
+        fillTransparency    = 0.4,
+        outlineTransparency = 0,
     },
 
     -- font
     fontSize = 13,
     font     = 2,
 
-    -- team check: override this to return false for allies, true for enemies
-    -- default: always true (draw everyone except self)
+    -- team check: return false for allies, true for enemies
     isEnemy = function(player)
         return true
     end,
 }
+
+-- ================================================================
+-- Backward compatibility (v6 style)
+-- Old scripts set enables on the sub-tables, e.g. esp.box.enabled = true
+-- or esp.healthText.matchGradient = true. These proxy to esp.toggles so
+-- both the v6 way and the new esp.toggles.* way work, with one source of
+-- truth. Reading/writing .enabled (and .matchGradient) just maps across.
+-- ================================================================
+do
+    local function proxyEnable(subName, keymap)
+        local t = esp[subName]
+        setmetatable(t, {
+            __index = function(tbl, k)
+                local tk = keymap[k]
+                if tk ~= nil then return esp.toggles[tk] end
+                return rawget(tbl, k)
+            end,
+            __newindex = function(tbl, k, v)
+                local tk = keymap[k]
+                if tk ~= nil then esp.toggles[tk] = v else rawset(tbl, k, v) end
+            end,
+        })
+    end
+    proxyEnable("box",        { enabled = "box" })
+    proxyEnable("filledBox",  { enabled = "boxFill" })
+    proxyEnable("healthBar",  { enabled = "healthBar" })
+    proxyEnable("healthText", { enabled = "healthText", matchGradient = "healthTextMatchBar" })
+    proxyEnable("name",       { enabled = "name" })
+    proxyEnable("distance",   { enabled = "distance" })
+    proxyEnable("weapon",     { enabled = "weapon" })
+    proxyEnable("viewAngle",  { enabled = "viewAngle" })
+    proxyEnable("chams",      { enabled = "chams" })
+end
 
 -- ================================================================
 -- Constants
@@ -149,22 +177,19 @@ local COLOR_VIS_FILL  = colornew(0,255,0)
 local COLOR_VIS_OUT   = colornew(0,180,0)
 local COLOR_INVIS_FILL= colornew(255,0,0)
 local COLOR_INVIS_OUT = colornew(180,0,0)
-local color3fromHSV = Color3.fromHSV
-local color3toHSV   = Color3.toHSV
+local color3fromHSV   = Color3.fromHSV
+local color3toHSV     = Color3.toHSV
 
--- Smooth HSV-space interpolation between two Color3 values.
--- t=0 → colorA, t=1 → colorB.  Hue wraps the short way around.
+-- Smooth HSV interpolation (short hue arc) — vivid green→yellow→orange→red.
+-- t = 0 -> colorA, t = 1 -> colorB.
 local function lerpGradColor(t, colorA, colorB)
     local h1, s1, v1 = color3toHSV(colorA)
     local h2, s2, v2 = color3toHSV(colorB)
-    -- take the shortest arc between hues
     local dh = h2 - h1
     if dh >  0.5 then dh = dh - 1 end
     if dh < -0.5 then dh = dh + 1 end
     local h = (h1 + dh * t) % 1
-    local s = s1 + (s2 - s1) * t
-    local v = v1 + (v2 - v1) * t
-    return color3fromHSV(h, s, v)
+    return color3fromHSV(h, s1 + (s2 - s1) * t, v1 + (v2 - v1) * t)
 end
 
 local CORNER_DEFS = {  -- { cornerFracX, cornerFracY, dirX, dirY }
@@ -175,7 +200,7 @@ local CORNER_DEFS = {  -- { cornerFracX, cornerFracY, dirX, dirY }
 }
 
 -- ================================================================
--- Frame counter (monotonic, bumped each Heartbeat)
+-- Frame counter
 -- ================================================================
 local _frame = 0
 bindConn(run.Heartbeat:Connect(function()
@@ -183,7 +208,7 @@ bindConn(run.Heartbeat:Connect(function()
 end))
 
 -- ================================================================
--- GetPlayers cache (reuse table, refresh once per frame)
+-- GetPlayers cache
 -- ================================================================
 local _cachedPlayers      = {}
 local _cachedPlayersFrame = -1
@@ -200,14 +225,14 @@ local function getPlayers()
 end
 
 -- ================================================================
--- heightScale cache (recompute only when FOV / viewport changes)
+-- heightScale cache
 -- ================================================================
 local _cachedVpY, _cachedFov, _cachedHeightScale
 
 -- ================================================================
--- Visibility cache  (recycled each render frame)
+-- Visibility cache
 -- ================================================================
-local _visCache     = {}  -- [Player] = bool (has LOS)
+local _visCache     = {}
 local _visCachePool = {}
 local _visCachePoolN= 0
 
@@ -253,7 +278,7 @@ end
 -- ================================================================
 -- Player pool
 -- ================================================================
-local _pool = {}   -- [Player] = entry
+local _pool = {}
 
 local function allocate(player)
     if _pool[player] then return end
@@ -262,10 +287,10 @@ local function allocate(player)
         box         = newDrawing("Square", { Thickness = 1,  Visible = false }),
         filledBox   = newDrawing("Square", { Filled = true,  Visible = false }),
         corners     = {},
-        healthOutline = newDrawing("Line", { Thickness = 4,  Visible = false, Color = COLOR_BLACK }),
+        healthOutline = newDrawing("Line", { Thickness = 3, Visible = false, Color = COLOR_BLACK }),
         healthGrad  = (function()
             local t = {}
-            for i = 1, 20 do
+            for i = 1, HEALTH_SLICES do
                 tableinsert(t, newDrawing("Line", { Thickness = 2, Visible = false }))
             end
             return t
@@ -277,8 +302,7 @@ local function allocate(player)
         cham        = newCham({ Enabled = false }),
         _hidden     = false,
         _fontSize   = 13,
-        _lastDist   = -1,
-        _lastTool   = nil,
+        _toolName   = nil,
         _toolAt     = 0,
     }
     for i = 1, 8 do
@@ -311,7 +335,7 @@ local function hideEntry(e)
     e.filledBox.Visible   = false
     e.healthOutline.Visible = false
     local hg = e.healthGrad
-    for i = 1, 20 do hg[i].Visible = false end
+    for i = 1, HEALTH_SLICES do hg[i].Visible = false end
     e.healthText.Visible  = false
     e.infoText.Visible    = false
     e.viewAngle.Visible   = false
@@ -329,25 +353,23 @@ end
 local function watchPlayer(player)
     if player == lp then return end
     allocate(player)
-    player.CharacterAdded:Connect(function() allocate(player) end)
+    bindConn(player.CharacterAdded:Connect(function() allocate(player) end))
 end
 
 for _, p in ipairs(players:GetPlayers()) do watchPlayer(p) end
 bindConn(players.PlayerAdded:Connect(watchPlayer))
 bindConn(players.PlayerRemoving:Connect(release))
 
--- hide everything when local player dies
 bindConn(lp.CharacterRemoving:Connect(function()
     for _, e in pairs(_pool) do hideEntry(e) end
 end))
 
 -- ================================================================
--- Main render loop (staggered: full draw on even frames, hide-only on odd)
+-- Main render loop
 -- ================================================================
 bindConn(run.RenderStepped:Connect(function()
     local isRenderFrame = (_frame % 2 == 0)
 
-    -- recycle visibility cache back to pool (capped at 32 to prevent unbounded growth)
     if isRenderFrame then
         for k, v in pairs(_visCache) do
             if _visCachePoolN < 32 then
@@ -364,12 +386,13 @@ bindConn(run.RenderStepped:Connect(function()
     local char      = lp.Character
     local localRoot = char and char:FindFirstChild("HumanoidRootPart")
 
-    -- hoist settings reads once per render frame
+    local sTog
     local sBox, sFilled, sHealth, sHealthTxt
     local sName, sDist, sWeapon, sViewAngle, sChams
     local vpY, heightScale
 
     if isRenderFrame then
+        sTog       = esp.toggles
         sBox       = esp.box
         sFilled    = esp.filledBox
         sHealth    = esp.healthBar
@@ -405,7 +428,6 @@ bindConn(run.RenderStepped:Connect(function()
         local humanoid = model and model:FindFirstChildOfClass("Humanoid")
         local hrp      = model and model:FindFirstChild("HumanoidRootPart")
 
-        -- renderable check
         local renderable = false
         local dist = 0
         if esp.enabled
@@ -422,10 +444,8 @@ bindConn(run.RenderStepped:Connect(function()
             continue
         end
 
-        -- on hide-only frames skip draw (but hide above already ran)
         if not isRenderFrame then continue end
 
-        -- font size (only write when changed)
         local fs = esp.fontSize
         if e._fontSize ~= fs then
             e._fontSize    = fs
@@ -442,7 +462,6 @@ bindConn(run.RenderStepped:Connect(function()
         end
         e._hidden = false
 
-        -- box dimensions
         local boxH  = mathmax(6 * heightScale / center.Z * 0.92, 10)
         local boxW  = mathfloor(boxH * 0.72)
         local boxX  = mathfloor(center.X - boxW / 2)
@@ -450,7 +469,7 @@ bindConn(run.RenderStepped:Connect(function()
         local botY  = boxY + boxH + 1
 
         -- ---- chams ----
-        if sChams.enabled then
+        if sTog.chams then
             e.cham.Adornee = model
             if sChams.visCheck then
                 local vis = getVisible(player, camera, model)
@@ -468,7 +487,7 @@ bindConn(run.RenderStepped:Connect(function()
         end
 
         -- ---- filled box ----
-        if sFilled.enabled then
+        if sTog.boxFill then
             e.filledBox.Size         = vec2(boxW - 2, boxH - 2)
             e.filledBox.Position     = vec2(boxX + 1, boxY + 1)
             e.filledBox.Color        = sFilled.color
@@ -479,7 +498,7 @@ bindConn(run.RenderStepped:Connect(function()
         end
 
         -- ---- box ----
-        if sBox.enabled then
+        if sTog.box then
             if sBox.type == "Corner" then
                 e.boxOutline.Visible = false
                 e.box.Visible        = false
@@ -505,93 +524,94 @@ bindConn(run.RenderStepped:Connect(function()
             cn[5].Visible=false;cn[6].Visible=false;cn[7].Visible=false;cn[8].Visible=false
         end
 
-        -- ---- smooth gradient health bar (20 slices) ----
-        local _ratio = mathclamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
-        -- pre-compute the gradient color at the current health ratio for reuse by healthText
+        -- ---- health bar: smooth gradient mapped to the bar (green end empties first) ----
+        local _ratio     = mathclamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
         local _gradColor = lerpGradColor(_ratio, sHealth.colorLow, sHealth.colorHigh)
+        local hg = e.healthGrad
 
-        if sHealth.enabled then
-            local hg = e.healthGrad
-
+        if sTog.healthBar then
             if sHealth.position == "Top" then
-                -- horizontal bar above the box: left=red(0hp end), right=green(full hp end)
-                local barY    = boxY - 6
-                local barLeft = boxX
-                local barRight= boxX + boxW
-                local fillW   = _ratio * (barRight - barLeft)
-
-                e.healthOutline.Thickness = 6
+                -- horizontal bar above the box; green (right/full) depletes first
+                local barY     = boxY - 6
+                local barLeft  = boxX
+                local fullW    = boxW
+                e.healthOutline.Thickness = 4
                 e.healthOutline.From    = vec2(barLeft - 1,  barY)
-                e.healthOutline.To      = vec2(barRight + 1, barY)
+                e.healthOutline.To      = vec2(barLeft + fullW + 1, barY)
                 e.healthOutline.Visible = sHealth.outline
 
-                if fillW < 1 then
-                    for _i = 1, 20 do hg[_i].Visible = false end
-                else
-                    local sliceW = fillW / 20
-                    for i = 1, 20 do
-                        local t      = (i - 0.5) / 20
-                        local seg    = hg[i]
-                        seg.From    = vec2(barLeft + (i-1) * sliceW, barY)
-                        seg.To      = vec2(barLeft + i     * sliceW, barY)
-                        seg.Color   = lerpGradColor(t, sHealth.colorLow, sHealth.colorHigh)
-                        seg.Visible = true
+                local N = mathclamp(mathfloor(fullW / 3), 8, HEALTH_SLICES)
+                for i = 1, HEALTH_SLICES do
+                    if i > N then hg[i].Visible = false
+                    else
+                        local tL = (i - 1) / N
+                        local tR = i / N
+                        if tL >= _ratio then
+                            hg[i].Visible = false
+                        else
+                            local rF  = mathmin(tR, _ratio)
+                            local seg = hg[i]
+                            seg.Thickness = 2
+                            seg.From    = vec2(barLeft + tL * fullW, barY)
+                            seg.To      = vec2(barLeft + rF * fullW, barY)
+                            seg.Color   = lerpGradColor((tL + rF) * 0.5, sHealth.colorLow, sHealth.colorHigh)
+                            seg.Visible = true
+                        end
                     end
                 end
             else
-                -- vertical bar left of the box: bottom=red, top=green
+                -- vertical bar left of the box; green (top/full) depletes first
                 local barX    = boxX - 6
                 local barBot  = boxY + boxH
-                local barTop  = boxY
-                local fillBot = barBot
-                local fillH   = _ratio * (barBot - barTop)
-
-                e.healthOutline.Thickness = 4
+                local fullH   = boxH
+                e.healthOutline.Thickness = 3
                 e.healthOutline.From    = vec2(barX, barBot + 1)
-                e.healthOutline.To      = vec2(barX, barTop - 1)
+                e.healthOutline.To      = vec2(barX, boxY - 1)
                 e.healthOutline.Visible = sHealth.outline
 
-                if fillH < 1 then
-                    for _i = 1, 20 do hg[_i].Visible = false end
-                else
-                    local sliceH = fillH / 20
-                    for i = 1, 20 do
-                        local t   = (i - 0.5) / 20
-                        local seg = hg[i]
-                        seg.From    = vec2(barX, fillBot - (i-1) * sliceH)
-                        seg.To      = vec2(barX, fillBot - i     * sliceH)
-                        seg.Color   = lerpGradColor(t, sHealth.colorLow, sHealth.colorHigh)
-                        seg.Visible = true
+                local N = mathclamp(mathfloor(fullH / 3), 8, HEALTH_SLICES)
+                for i = 1, HEALTH_SLICES do
+                    if i > N then hg[i].Visible = false
+                    else
+                        local tB = (i - 1) / N   -- 0 = bottom (empty/colorLow)
+                        local tT = i / N         -- 1 = top (full/colorHigh)
+                        if tB >= _ratio then
+                            hg[i].Visible = false
+                        else
+                            local tF  = mathmin(tT, _ratio)
+                            local seg = hg[i]
+                            seg.Thickness = 2
+                            seg.From    = vec2(barX, barBot - tB * fullH)
+                            seg.To      = vec2(barX, barBot - tF * fullH)
+                            seg.Color   = lerpGradColor((tB + tF) * 0.5, sHealth.colorLow, sHealth.colorHigh)
+                            seg.Visible = true
+                        end
                     end
                 end
             end
         else
             e.healthOutline.Visible = false
-            local hg = e.healthGrad
-            for i = 1, 20 do hg[i].Visible = false end
+            for i = 1, HEALTH_SLICES do hg[i].Visible = false end
         end
 
         -- ---- health text ----
-        if sHealthTxt.enabled then
+        if sTog.healthText then
             local pct = mathfloor(_ratio * 100 + 0.5)
             e.healthText.Text  = pct .. "%"
-            -- Left bar: text sits to the left of the box; Top bar: text sits left of bar inline
-            if sHealth.enabled and sHealth.position == "Top" then
+            if sTog.healthBar and sHealth.position == "Top" then
                 e.healthText.Position = vec2(boxX - 24, boxY - 6 - 1)
             else
                 e.healthText.Position = vec2(boxX - 24, boxY)
             end
-            e.healthText.Color    = sHealthTxt.matchGradient and _gradColor or sHealthTxt.color
+            e.healthText.Color    = sTog.healthTextMatchBar and _gradColor or sHealthTxt.color
             e.healthText.Visible  = true
         else
             e.healthText.Visible = false
         end
 
         -- ---- name ----
-        if sName.enabled then
-            -- when health bar is on top, push name above it so they don't overlap
-            -- bar sits at boxY-6; clear by font size + 2px padding
-            local nameY = (sHealth.enabled and sHealth.position == "Top")
+        if sTog.name then
+            local nameY = (sTog.healthBar and sHealth.position == "Top")
                 and (boxY - 6 - fs - 2)
                 or  (boxY - fs - 3)
             e.name.Text     = sName.displayName and player.DisplayName or player.Name
@@ -603,13 +623,12 @@ bindConn(run.RenderStepped:Connect(function()
             e.name.Visible = false
         end
 
-        -- ---- info text: distance + weapon (combined to save a drawing) ----
+        -- ---- info text: distance + weapon ----
         local infoStr = nil
-        local fd = sDist.enabled and mathfloor(dist) or nil
+        local fd = sTog.distance and mathfloor(dist) or nil
 
-        -- weapon: refresh at most every 15 frames (child scan is expensive)
         local toolName = nil
-        if sWeapon.enabled then
+        if sTog.weapon then
             if e._toolName == nil or _frame - e._toolAt >= 15 then
                 local tool = model:FindFirstChildOfClass("Tool")
                 e._toolName = tool and tool.Name or "Fists"
@@ -629,7 +648,7 @@ bindConn(run.RenderStepped:Connect(function()
         if infoStr then
             e.infoText.Text     = infoStr
             e.infoText.Position = vec2(center.X, botY)
-            e.infoText.Color    = sDist.enabled and sDist.color or sWeapon.color
+            e.infoText.Color    = sTog.distance and sDist.color or sWeapon.color
             e.infoText.Font     = esp.font
             e.infoText.Visible  = true
         else
@@ -637,7 +656,7 @@ bindConn(run.RenderStepped:Connect(function()
         end
 
         -- ---- view angle ----
-        if sViewAngle.enabled and head then
+        if sTog.viewAngle and head then
             local hcf      = head.CFrame
             local lookWorld= hcf.Position + hcf.LookVector * sViewAngle.length
             local lookPt   = camera:WorldToViewportPoint(lookWorld)
@@ -652,7 +671,7 @@ bindConn(run.RenderStepped:Connect(function()
 end))
 
 -- ================================================================
--- Unload: clean up all drawings, connections, chams
+-- Unload
 -- ================================================================
 esp.Unload = function()
     for _, conn in ipairs(teardown.connections) do
@@ -670,8 +689,6 @@ esp.Unload = function()
     teardown.instances   = {}
 end
 
--- expose globally so the script that loads this can call esp.Unload()
--- and so a re-exec auto-unloads the previous instance
 if type(getgenv().__vaultEspUnload) == "function" then
     pcall(getgenv().__vaultEspUnload)
 end
